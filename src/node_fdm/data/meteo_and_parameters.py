@@ -51,6 +51,7 @@ def detect_constant_segments(
 
     y = f[var_name].astype(float).values
 
+    y_orig = y.copy()
     if smooth_window is not None and smooth_window > 1:
         if smooth_method == "rolling":
             y = (
@@ -59,7 +60,17 @@ def detect_constant_segments(
                 .mean()
                 .values
             )
+        elif smooth_method == "binned":
+            y_binned = y.copy()
+            for start in range(0, len(y), smooth_window):
+                stop = min(start + smooth_window, len(y))
+                chunk = y[start:stop]
+                if np.isfinite(chunk).any():
+                    y_binned[start:stop] = np.nanmean(chunk)
+            y = y_binned
         elif smooth_method == "savgol":
+            y = pd.Series(y).interpolate(method="linear", limit_direction="both")
+            y = y.ffill().bfill().values
             win = min(smooth_window, len(y) - (len(y) % 2 == 0))
             y = savgol_filter(y, window_length=win, polyorder=2, mode="interp")
 
@@ -74,15 +85,22 @@ def detect_constant_segments(
                 "No altitude column found ('altitude' or 'Alt') while use_alt=True"
             )
 
-    dy = np.abs(np.diff(y))
-    stable = np.concatenate([[False], dy < tol])
+    # Replaced dy < tol with sliding window min/max variance 
+    # to prevent smooth climbs from bypassing the tolerance point-to-point.
+    y_series = pd.Series(y)
+    rolling_max = y_series.rolling(window=min_len, center=True, min_periods=1).max()
+    rolling_min = y_series.rolling(window=min_len, center=True, min_periods=1).min()
+    dy = (rolling_max - rolling_min).values
+    
+    stable = np.concatenate([[False], dy[1:] < tol])
 
     segments = []
     start = None
     for i, s in enumerate(stable):
         cond_alt = (not use_alt) or (alt[i] > alt_threshold)
         cond_abs = (min_abs_value is None) or (np.abs(y[i]) > min_abs_value)
-        cond = s and cond_alt and cond_abs
+        cond_valid = not np.isnan(y_orig[i])
+        cond = s and cond_alt and cond_abs and cond_valid
 
         if cond and start is None:
             start = i
@@ -93,7 +111,7 @@ def detect_constant_segments(
                     "end_idx": i - 1,
                     "start_time": time[start],
                     "end_time": time[i - 1],
-                    "var_mean": np.mean(y[start:i]),
+                    "var_mean": np.mean(y_orig[start:i]),
                 }
                 if use_alt:
                     seg["alt_mean"] = np.mean(alt[start:i])
@@ -106,7 +124,7 @@ def detect_constant_segments(
             "end_idx": len(time) - 1,
             "start_time": time[start],
             "end_time": time[-1],
-            "var_mean": np.mean(y[start:]),
+            "var_mean": np.mean(y_orig[start:]),
         }
         if use_alt:
             seg["alt_mean"] = np.mean(alt[start:])
@@ -138,14 +156,65 @@ def add_segment_column(f, segments, col_name, fill_value=0.0):
     return f
 
 
+def _mach_regime_time_blocks(
+    mach_segments: List[Dict[str, Any]],
+    *,
+    min_alt_ft: float = 28_000.0,
+    min_mach: float | None = None,
+    bridge_s: float = 600.0,
+) -> List[Tuple[float, float]]:
+    """Contiguous cruise Mach-regime intervals where CAS commands must not be inferred.
+
+    High-altitude Mach plateaus are merged when separated by short gaps (e.g. Mach retargeting
+    or Mode S dropouts). CAS detection is suppressed for the whole block, not only inside each
+    detected Mach segment.
+
+    Qualification uses mean segment altitude (``min_alt_ft``). Optional ``min_mach`` avoids
+    masking when only low-Mach plateaus are detected; when unset, any high-altitude Mach
+    plateau blocks CAS.
+    """
+    cruise: List[Dict[str, Any]] = []
+    for seg in mach_segments:
+        alt = seg.get("alt_mean", np.nan)
+        mach = seg.get("var_mean", np.nan)
+        if not (np.isfinite(alt) and alt >= min_alt_ft):
+            continue
+        if min_mach is not None and (not np.isfinite(mach) or mach < min_mach):
+            continue
+        cruise.append(seg)
+    if not cruise:
+        return []
+
+    cruise = sorted(cruise, key=lambda s: s["start_time"])
+    blocks: List[Tuple[float, float]] = []
+    block_start = float(cruise[0]["start_time"])
+    block_end = float(cruise[0]["end_time"])
+    for seg in cruise[1:]:
+        gap = float(seg["start_time"]) - block_end
+        if gap <= bridge_s:
+            block_end = max(block_end, float(seg["end_time"]))
+        else:
+            blocks.append((block_start, block_end))
+            block_start = float(seg["start_time"])
+            block_end = float(seg["end_time"])
+    blocks.append((block_start, block_end))
+    return blocks
+
+
 def build_spd_and_vert_selected_from_segments(
     f: pd.DataFrame, config: Dict[str, Any]
 ) -> pd.DataFrame:
     """Build selected variables (Mach, CAS, vertical_rate, altitude) from detected segments.
 
+    Mach segments are detected first. CAS segments are detected only outside the cruise
+    Mach regime: from the first qualifying high-altitude Mach plateau through the last,
+    including short gaps between Mach plateaus.
+
     Args:
         f: Input flight DataFrame.
-        config: Segment detection configuration dictionary.
+        config: Segment detection configuration dictionary. Optional ``mach_regime`` keys:
+            ``min_alt_ft`` (default 28000), ``min_mach`` (default None = altitude only),
+            ``bridge_s`` (default 600).
 
     Returns:
         DataFrame with selected variables added.
@@ -158,18 +227,31 @@ def build_spd_and_vert_selected_from_segments(
 
     f_cas = f.copy()
     t = f["time"] if "time" in f.columns else f.index
-    if len(mach_segments) > 0:
-        for seg in mach_segments:
-            mask = (t >= seg["start_time"]) & (t <= seg["end_time"])
-            f_cas.loc[mask, "CAS"] = np.nan
+    regime_cfg = config.get("mach_regime", {})
+    min_mach_raw = regime_cfg.get("min_mach", None)
+    min_mach = None if min_mach_raw is None else float(min_mach_raw)
+    regime_blocks = _mach_regime_time_blocks(
+        mach_segments,
+        min_alt_ft=float(regime_cfg.get("min_alt_ft", 28_000.0)),
+        min_mach=min_mach,
+        bridge_s=float(regime_cfg.get("bridge_s", 600.0)),
+    )
+    for block_start, block_end in regime_blocks:
+        mask = (t >= block_start) & (t <= block_end)
+        f_cas.loc[mask, "CAS"] = np.nan
 
     cas_cfg = config.get("cas", {})
     cas_segments, _ = detect_constant_segments(f_cas, var_name="CAS", **cas_cfg)
     f = add_segment_column(f, cas_segments, "cas_sel", fill_value=np.nan)
+    f.loc[f["mach_sel"].notna(), "cas_sel"] = np.nan
 
     vz_cfg = config.get("vz", {})
     vz_segments, _ = detect_constant_segments(f, var_name="vertical_rate", **vz_cfg)
     f = add_segment_column(f, vz_segments, "vz_sel", fill_value=np.nan)
+
+    h_cfg = config.get("h_sel")
+    if h_cfg is not None:
+        f["h_sel"] = compute_h_sel(f, **h_cfg)
 
     if config.get("add_alt", False):
         alt_cfg = config.get("alt", {})
@@ -179,6 +261,54 @@ def build_spd_and_vert_selected_from_segments(
         f["selected_mcp"] = f["selected_mcp"].bfill()
 
     return f
+
+
+def compute_h_sel(
+    df: pd.DataFrame,
+    vz_tol: float = 250,
+    min_stable_s: float = 10,
+    quantize: int = 100,
+) -> pd.Series:
+    """Infer altitude intent from VZ-stable segments plus a landing anchor."""
+    alt = pd.to_numeric(df["altitude"], errors="coerce").values.astype(float)
+    vz = pd.to_numeric(df["vertical_rate"], errors="coerce").values.astype(float)
+    ts_ns = pd.to_datetime(df["timestamp"]).values.astype("int64")
+    dt = np.concatenate([[1.0], np.diff(ts_ns) / 1e9])
+    dt = np.clip(dt, 0.5, 30.0)
+
+    win = min(21, max(7, int(40 / dt.mean()) | 1))
+    if len(alt) < win + 2:
+        return pd.Series(np.nan, index=df.index)
+
+    alt_s = savgol_filter(alt, window_length=win, polyorder=2)
+    vz_s = savgol_filter(vz, window_length=win, polyorder=2)
+
+    intent = np.full(len(alt), np.nan)
+    stable = np.abs(vz_s) < vz_tol
+    i = 0
+    while i < len(stable):
+        if stable[i]:
+            j = i + 1
+            while j < len(stable) and stable[j]:
+                j += 1
+            if dt[i:j].sum() >= min_stable_s:
+                intent[i:j] = round(float(np.nanmedian(alt_s[i:j])) / quantize) * quantize
+            i = j
+        else:
+            i += 1
+
+    n_last = max(3, int(30 / max(dt[-5:].mean(), 0.5)))
+    last_anchor = round(float(np.nanmedian(alt[-n_last:])) / quantize) * quantize
+    intent[-1] = last_anchor
+
+    recent_secs = min(len(alt), max(10, int(60 / max(dt.mean(), 1.0))))
+    recent_alt = np.nanmedian(alt[-recent_secs:])
+    recent_vz = np.nanmedian(vz[-recent_secs:])
+    if recent_alt < 2500 and recent_vz < -100:
+        intent[-n_last:] = last_anchor
+
+    s = pd.Series(intent, index=df.index)
+    return s.bfill().ffill().clip(0, 41000)
 
 
 def isa_pressure(h_m: np.ndarray) -> np.ndarray:

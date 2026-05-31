@@ -72,8 +72,8 @@ selected_param_config = {
         "min_len": 30,
         "use_alt": False,
         "min_abs_value": 50,
-        "smooth_window": 15,
-        "smooth_method": "savgol",
+        "smooth_window": 45,
+        "smooth_method": "binned",
     },
     "add_alt": False,
 }
